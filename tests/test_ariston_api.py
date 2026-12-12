@@ -77,6 +77,196 @@ class FakeAsyncRateLimitedResponse(FakeAsyncResponse):
 
 
 class AristonAPIRequestTests(unittest.TestCase):
+    def test_request_logs_redact_private_values_and_keep_json(self):
+        private_value = "synthetic-private-value"
+        redacted = "[REDACTED]"
+        path = (
+            f"https://basic-user:{private_value}@example.test/api/remote/menuItems/gw-1"
+            f"?menuItems=349,348&auth%5Ftoken={private_value}&accountId=account-1"
+        )
+        params = {"Authorization": private_value, "culture": "en-US"}
+
+        def payload(value, coordinate):
+            return {
+                "token": value,
+                "account": {
+                    "email": value,
+                    "userName": value,
+                    "FirstName": value,
+                    "LastName": value,
+                    "postalCode": value,
+                    "Phone": value,
+                    "phoneNumber": value,
+                    "mobileNumber": value,
+                    "CountryCode": "PT",
+                    "CountryBounds": {
+                        "neLat": 2,
+                        "neLng": 3,
+                        "swLat": 0,
+                        "swLng": 1,
+                        "markerLat": 1,
+                        "markerLng": 2,
+                    },
+                    "loc": {
+                        "city": 42,
+                        "cityName": value,
+                        "adm1Name": value,
+                        "adm2Name": value,
+                        "postalCode": value,
+                        "lat": coordinate,
+                        "lng": coordinate,
+                    },
+                    "accountId": "account-1",
+                },
+                "items": [
+                    {
+                        "ar.authToken": value,
+                        "Refresh-Token": value,
+                        "access_token": value,
+                        "password": value,
+                        "clientSecret": value,
+                        "Set-Cookie": value,
+                        "gatewayId": "gw-1",
+                        "deviceId": "device-1",
+                        "tokenType": "Bearer",
+                        "temperatures": [20, 21],
+                        "geofenceConfig": {"lat": coordinate, "lng": coordinate},
+                    }
+                ],
+            }
+
+        for is_async in (False, True):
+            with self.subTest(is_async=is_async):
+                api = AristonAPI("user", "password")
+                response = payload(private_value, 9.8125)
+                session = FakeAsyncSession(FakeAsyncResponse(response))
+                with (
+                    self.assertLogs("ariston.ariston_api", level="DEBUG") as logs,
+                    patch(
+                        "ariston.ariston_api.requests.request",
+                        return_value=FakeResponse(response),
+                    ) as request,
+                    patch(
+                        "ariston.ariston_api.aiohttp.ClientSession", return_value=session
+                    ),
+                ):
+                    if is_async:
+                        result = asyncio.run(api._async_get(path, params))
+                        request_args, request_kwargs = session.calls[0]
+                    else:
+                        result = api._get(path, params)
+                        request_args, request_kwargs = request.call_args
+
+                self.assertTrue(
+                    result is response and result == payload(private_value, 9.8125)
+                )
+                self.assertTrue(
+                    request_args[1] == path and request_kwargs["params"] == params
+                )
+                log_output = "\n".join(logs.output)
+                self.assertTrue(
+                    private_value not in log_output, "Private value appeared in debug logs"
+                )
+                self.assertTrue(
+                    "basic-user" not in log_output, "URL user appeared in debug logs"
+                )
+                self.assertIn("menuItems=349,348", log_output)
+                self.assertIn("accountId=account-1", log_output)
+                self.assertIn("auth%5Ftoken=[REDACTED]", log_output)
+                self.assertIn("'culture': 'en-US'", log_output)
+                self.assertTrue(
+                    f"Response {payload(redacted, redacted)}" in log_output,
+                    "The JSON log did not preserve the expected fields and redactions",
+                )
+
+    def test_async_http_status_log_redacts_private_url_values(self):
+        private_value = "synthetic-private-value"
+        api = AristonAPI("user", "password")
+        endpoint = "https://example.test/api/remote/plants/gw-1"
+        path = f"{endpoint}?token={private_value}&accountId=account-1"
+        session = FakeAsyncSession(FakeAsyncResponse(status_code=404))
+        with (
+            self.assertLogs("ariston.ariston_api", level="DEBUG") as logs,
+            patch("ariston.ariston_api.aiohttp.ClientSession", return_value=session),
+        ):
+            self.assertIsNone(asyncio.run(api._async_get(path)))
+
+        log_output = "\n".join(logs.output)
+        self.assertTrue(private_value not in log_output, "Private URL value appeared in logs")
+        self.assertIn(
+            f"HTTP 404 for GET {endpoint}?token=[REDACTED]&accountId=account-1",
+            log_output,
+        )
+
+    def test_async_non_json_response_hides_headers_in_exception(self):
+        private_token = "synthetic-private-token"
+        private_cookie = "synthetic-private-cookie"
+        path = "https://example.test/api/remote/plants"
+        error = aiohttp.ContentTypeError(
+            request_info=aiohttp.RequestInfo(
+                path, "GET", {"ar.authToken": private_token}, path
+            ),
+            history=(),
+            status=200,
+            message="Unexpected content type",
+            headers={"Set-Cookie": private_cookie},
+        )
+        response = FakeAsyncResponse(content=b"<html>")
+        response.json = AsyncMock(side_effect=error)
+        with (
+            patch(
+                "ariston.ariston_api.aiohttp.ClientSession",
+                return_value=FakeAsyncSession(response),
+            ),
+            self.assertRaises(ConnectionException) as raised,
+        ):
+            asyncio.run(AristonAPI("user", "password")._async_get(path))
+
+        message = str(raised.exception)
+        self.assertIn("not JSON", message)
+        output = f"{message} {raised.exception!r}"
+        self.assertTrue(
+            private_token not in output and private_cookie not in output,
+            "Private headers appeared in the error",
+        )
+        self.assertTrue(
+            raised.exception.__cause__ is None and raised.exception.__context__ is None,
+            "The original error with private headers was retained",
+        )
+
+    def test_rate_limit_exception_representation_hides_response_body(self):
+        content = b"synthetic-private-value"
+        for is_async in (False, True):
+            with self.subTest(is_async=is_async):
+                api = AristonAPI("user", "password")
+                response = FakeAsyncRateLimitedResponse()
+                response.content = FakeAsyncContent(content)
+                with (
+                    patch(
+                        "ariston.ariston_api.requests.request",
+                        return_value=FakeResponse(status_code=429, content=content),
+                    ),
+                    patch(
+                        "ariston.ariston_api.aiohttp.ClientSession",
+                        return_value=FakeAsyncSession(response),
+                    ),
+                    self.assertRaises(ConnectionException) as error,
+                ):
+                    if is_async:
+                        asyncio.run(api.async_get_detailed_devices())
+                    else:
+                        api.get_detailed_devices()
+
+                for message in (str(error.exception), repr(error.exception)):
+                    self.assertTrue(
+                        content.decode() not in message, "Private body appeared in the error"
+                    )
+                    self.assertIn("429", message)
+                self.assertTrue(
+                    error.exception.args[1] == (content if is_async else content.decode())
+                )
+                self.assertGreater(error.exception.retry_after, 0)
+
     def test_login_token_is_sent_with_followup_request(self):
         api = AristonAPI(
             "user@example.com",

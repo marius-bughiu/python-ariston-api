@@ -7,6 +7,7 @@ import math
 import re
 import time
 from typing import Any, NoReturn, Optional
+from urllib.parse import unquote_plus, urlsplit
 
 import asyncio
 import aiohttp
@@ -53,6 +54,106 @@ _UNPARSABLE_COOLDOWN_BASE_SECONDS = 60
 _UNPARSABLE_COOLDOWN_MAX_SECONDS = 600
 _INCOMPLETE_MENU_CACHE_TTL_SECONDS = 3600
 _PROPERTY_FALLBACK_CHUNK_SIZE = 8
+_LOG_REDACTION = "[REDACTED]"
+_LOG_FIELD_SEPARATOR = re.compile(r"[^a-z0-9]")
+_PRIVATE_LOG_FIELDS = frozenset(
+    {
+        "accesstoken",
+        "accountemail",
+        "accountusername",
+        "adm1name",
+        "adm2name",
+        "antiforgerytoken",
+        "apikey",
+        "arauthtoken",
+        "authorization",
+        "authtoken",
+        "cityname",
+        "clientsecret",
+        "cookie",
+        "cookies",
+        "csrftoken",
+        "email",
+        "emailaddress",
+        "firstname",
+        "idtoken",
+        "lastname",
+        "lat",
+        "lng",
+        "mobilenumber",
+        "passwd",
+        "password",
+        "phone",
+        "phonenumber",
+        "postalcode",
+        "proxyauthorization",
+        "pwd",
+        "refreshtoken",
+        "requestverificationtoken",
+        "secret",
+        "sessionid",
+        "sessiontoken",
+        "setcookie",
+        "token",
+        "useremail",
+        "username",
+        "usr",
+        "xcsrftoken",
+        "xxsrftoken",
+        "xsrftoken",
+    }
+)
+
+
+def _is_private_log_field(key: str) -> bool:
+    """Recognize private fields across common spellings and separators."""
+    return _LOG_FIELD_SEPARATOR.sub("", key.lower()) in _PRIVATE_LOG_FIELDS
+
+
+def _redact_log_data(value: Any) -> Any:
+    """Copy JSON for logs and error messages while masking private values."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                _LOG_REDACTION
+                if isinstance(key, str) and _is_private_log_field(key)
+                else _redact_log_data(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_log_data(item) for item in value]
+    return value
+
+
+def _redact_log_url(path: str) -> str:
+    """Mask URL credentials without changing diagnostic endpoint or query values."""
+    try:
+        parts = urlsplit(path)
+    except ValueError:
+        return "[invalid URL]"
+
+    query = []
+    for parameter in parts.query.split("&"):
+        key, separator, _ = parameter.partition("=")
+        if separator and _is_private_log_field(unquote_plus(key)):
+            parameter = f"{key}={_LOG_REDACTION}"
+        query.append(parameter)
+    return parts._replace(
+        netloc=parts.netloc.rsplit("@", 1)[-1],
+        query="&".join(query),
+        fragment="",
+    ).geturl()
+
+
+def _log_request(method: str, path: str, params: Optional[dict[str, Any]]) -> None:
+    if _LOGGER.isEnabledFor(logging.DEBUG):
+        _LOGGER.debug(
+            "Request method %s, path: %s, params: %s",
+            method,
+            _redact_log_url(path),
+            _redact_log_data(params),
+        )
 
 
 def _parse_block_seconds(content: bytes) -> Optional[int]:
@@ -137,6 +238,28 @@ class ConnectionException(Exception):
         """Initialize the connection exception with optional rate-limit delay."""
         super().__init__(*args)
         self.retry_after = retry_after
+
+    def __str__(self) -> str:
+        if self.args[:1] == (429,):
+            return "Rate limited (HTTP 429)"
+        return super().__str__()
+
+    def __repr__(self) -> str:
+        if self.args[:1] == (429,):
+            return f"{type(self).__name__}(429)"
+        return super().__repr__()
+
+
+async def _async_read_response_json(
+    response: aiohttp.ClientResponse, error_message: str
+) -> Any:
+    """Translate a content type error without keeping either set of headers."""
+    try:
+        return await response.json()
+    except aiohttp.ContentTypeError:
+        # Raise outside the handler so the error does not retain the headers.
+        pass
+    raise ConnectionException(error_message)
 
 
 class AristonAPI:
@@ -829,12 +952,7 @@ class AristonAPI:
             "ar.authToken": self.__token,
         }
 
-        _LOGGER.debug(
-            "Request method %s, path: %s, params: %s",
-            method,
-            path,
-            params,
-        )
+        _log_request(method, path, params)
         response = requests.request(
             method, path, params=params, json=body, headers=headers, timeout=30
         )
@@ -862,7 +980,8 @@ class AristonAPI:
             self._rate_limit_streak = 0
         if len(response.content) > 0:
             json = response.json()
-            _LOGGER.debug("Response %s", json)
+            if _LOGGER.isEnabledFor(logging.DEBUG):
+                _LOGGER.debug("Response %s", _redact_log_data(json))
             return json
 
         return None
@@ -971,7 +1090,9 @@ class AristonAPI:
                 "R2 SetData returned a non-JSON body (session expired?)"
             ) from err
         if isinstance(body, dict) and body.get("success") is False:
-            raise ConnectionException(f"R2 SetData reported failure: {body}")
+            raise ConnectionException(
+                f"R2 SetData reported failure: {_redact_log_data(body)}"
+            )
 
     def set_nuos_mode_via_r2(self, gw_id: str, value: NuosSplitOperativeMode) -> None:
         """Set a Nuos Split operative mode through the R2 web app.
@@ -1502,9 +1623,11 @@ class AristonAPI:
                         f"R2 GetData returned HTTP {response.status}"
                     )
                 try:
-                    body = await response.json()
+                    body = await _async_read_response_json(
+                        response, "R2 GetData returned no plant data (session expired?)"
+                    )
                     return body["data"]["plantData"]
-                except (aiohttp.ContentTypeError, KeyError, ValueError) as err:
+                except (KeyError, ValueError) as err:
                     # An expired R2 forms-auth session redirects to the login
                     # page: HTTP 200 text/html. Surface as ConnectionException
                     # so the caller's fresh-login retry fires.
@@ -1564,8 +1687,10 @@ class AristonAPI:
                         f"R2 SetData returned HTTP {response.status}"
                     )
                 try:
-                    body = await response.json()
-                except (aiohttp.ContentTypeError, ValueError) as err:
+                    body = await _async_read_response_json(
+                        response, "R2 SetData returned a non-JSON body (session expired?)"
+                    )
+                except ValueError as err:
                     # An expired session turns the POST into a redirect to
                     # the login page (HTTP 200 text/html) — auth failure,
                     # not success.
@@ -1573,7 +1698,9 @@ class AristonAPI:
                         "R2 SetData returned a non-JSON body (session expired?)"
                     ) from err
         if isinstance(body, dict) and body.get("success") is False:
-            raise ConnectionException(f"R2 SetData reported failure: {body}")
+            raise ConnectionException(
+                f"R2 SetData reported failure: {_redact_log_data(body)}"
+            )
 
     async def async_set_bsb_mode(self, gw_id: str, value: BsbOperativeMode) -> None:
         """Async set Bsb mode"""
@@ -1802,12 +1929,7 @@ class AristonAPI:
             "ar.authToken": self.__token,
         }
 
-        _LOGGER.debug(
-            "Request method %s, path: %s, params: %s",
-            method,
-            path,
-            params,
-        )
+        _log_request(method, path, params)
 
         # GALEVO property batches can take longer than other API requests.
         timeout = aiohttp.ClientTimeout(total=timeout_seconds)
@@ -1817,7 +1939,13 @@ class AristonAPI:
             )
 
             if not response.ok:
-                _LOGGER.debug("HTTP %s for %s %s", response.status, method, path)
+                if _LOGGER.isEnabledFor(logging.DEBUG):
+                    _LOGGER.debug(
+                        "HTTP %s for %s %s",
+                        response.status,
+                        method,
+                        _redact_log_url(path),
+                    )
                 match response.status:
                     case 405:
                         if not is_retry:
@@ -1870,8 +1998,11 @@ class AristonAPI:
             if time.time() >= self._blocked_until:
                 self._rate_limit_streak = 0
             if response.content_length and response.content_length > 0:
-                json = await response.json()
-                _LOGGER.debug("Response %s", json)
+                json = await _async_read_response_json(
+                    response, "Ariston API response is not JSON"
+                )
+                if _LOGGER.isEnabledFor(logging.DEBUG):
+                    _LOGGER.debug("Response %s", _redact_log_data(json))
                 return json
 
             return None
