@@ -52,6 +52,7 @@ _RATE_LIMIT_WAIT_LOG = "Rate limited (429) for %s seconds; waiting it out"
 _UNPARSABLE_COOLDOWN_BASE_SECONDS = 60
 _UNPARSABLE_COOLDOWN_MAX_SECONDS = 600
 _INCOMPLETE_MENU_CACHE_TTL_SECONDS = 3600
+_PROPERTY_FALLBACK_CHUNK_SIZE = 8
 
 
 def _parse_block_seconds(content: bytes) -> Optional[int]:
@@ -199,7 +200,12 @@ class AristonAPI:
         self._blocked_until = max(self._blocked_until, current_time + cooldown)
 
     def _prepare_rate_limit_retry(
-        self, content: bytes, headers: Any, is_retry: bool
+        self,
+        content: bytes,
+        headers: Any,
+        is_retry: bool,
+        *,
+        retry_on_http_429: bool = True,
     ) -> Optional[tuple[int, int]]:
         """Update rate-limit state and return the wait and epoch for a retry."""
         now = time.time()
@@ -213,8 +219,13 @@ class AristonAPI:
             return None
 
         wait_seconds = parsed + 1
-        _LOGGER.warning(_RATE_LIMIT_WAIT_LOG, wait_seconds)
         self._blocked_until = max(self._blocked_until, now + wait_seconds)
+        if not retry_on_http_429:
+            _LOGGER.warning(
+                "Rate limited (429); cooling down for %s seconds", wait_seconds
+            )
+            return None
+        _LOGGER.warning(_RATE_LIMIT_WAIT_LOG, wait_seconds)
         if is_retry or self._rate_limit_retry_in_flight:
             return None
 
@@ -1105,7 +1116,7 @@ class AristonAPI:
         items = self.get_items(features)
         try:
             properties = await self._async_request_properties(
-                path, items, features, culture, False
+                path, items, features, culture, False, retry_on_http_500=False
             )
         except (ConnectionException, asyncio.TimeoutError) as error:
             if (
@@ -1114,7 +1125,9 @@ class AristonAPI:
             ) or not items:
                 raise
             _LOGGER.warning(
-                "GALEVO properties batch failed with HTTP 500 or timed out; retrying in pairs"
+                "GALEVO properties batch of %s items failed (%s); trying smaller requests or cache",
+                len(items),
+                "HTTP 500" if isinstance(error, ConnectionException) else "timeout",
             )
             properties = await self._async_recover_properties(
                 path, items, features, culture, error
@@ -1144,6 +1157,7 @@ class AristonAPI:
             },
             timeout_seconds=90,
             retry_on_http_500=retry_on_http_500,
+            retry_on_http_429=False,
         )
 
     async def _async_cached_property(
@@ -1170,23 +1184,6 @@ class AristonAPI:
             )
             raise
 
-    async def _async_recover_property(
-        self,
-        path: str,
-        item: dict[str, Any],
-        features: dict[str, Any],
-        culture: str,
-    ) -> Any:
-        """Retry one property fresh, then cached on server error or timeout."""
-        try:
-            return await self._async_request_properties(
-                path, [item], features, culture, False, retry_on_http_500=False
-            )
-        except (ConnectionException, asyncio.TimeoutError) as error:
-            if isinstance(error, ConnectionException) and error.args[:1] != (500,):
-                raise
-            return await self._async_cached_property(path, item, features, culture)
-
     async def _async_recover_property_chunk(
         self,
         path: str,
@@ -1194,7 +1191,7 @@ class AristonAPI:
         features: dict[str, Any],
         culture: str,
     ) -> list[dict[str, Any]]:
-        """Retry a pair, splitting on server error or timeout."""
+        """Split a failed chunk, or use the cache for a single property."""
         try:
             response = await self._async_request_properties(
                 path, chunk, features, culture, False, retry_on_http_500=False
@@ -1206,15 +1203,15 @@ class AristonAPI:
                 response = await self._async_cached_property(
                     path, chunk[0], features, culture
                 )
-                return response.get("items", []) if response else []
-            recovered = []
-            for item in chunk:
-                response = await self._async_recover_property(
-                    path, item, features, culture
+            else:
+                middle = (len(chunk) + 1) // 2
+                left = await self._async_recover_property_chunk(
+                    path, chunk[:middle], features, culture
                 )
-                if response:
-                    recovered.extend(response.get("items", []))
-            return recovered
+                right = await self._async_recover_property_chunk(
+                    path, chunk[middle:], features, culture
+                )
+                return left + right
         return response.get("items", []) if response else []
 
     async def _async_recover_properties(
@@ -1225,15 +1222,24 @@ class AristonAPI:
         culture: str,
         initial_error: ConnectionException | asyncio.TimeoutError,
     ) -> dict[str, Any]:
-        """Collect pair retries, preserving the original error if none succeed."""
+        """Collect smaller requests or a cached value after the full batch fails."""
         properties = {"features": features, "items": []}
-        for index in range(0, len(items), 2):
-            chunk = items[index : index + 2]
-            properties["items"].extend(
-                await self._async_recover_property_chunk(
-                    path, chunk, features, culture
-                )
+        if len(items) == 1:
+            response = await self._async_cached_property(
+                path, items[0], features, culture
             )
+            if response:
+                properties["items"].extend(response.get("items", []))
+        else:
+            chunk_size = _PROPERTY_FALLBACK_CHUNK_SIZE
+            if len(items) <= chunk_size:
+                chunk_size = (len(items) + 1) // 2
+            for index in range(0, len(items), chunk_size):
+                properties["items"].extend(
+                    await self._async_recover_property_chunk(
+                        path, items[index : index + chunk_size], features, culture
+                    )
+                )
         if not properties["items"]:
             raise initial_error
         return properties
@@ -1784,6 +1790,7 @@ class AristonAPI:
         rate_limit_retry: bool = False,
         *,
         retry_on_http_500: bool = True,
+        retry_on_http_429: bool = True,
     ) -> Optional[dict[str, Any]]:
         """Async request with aiohttp"""
         if not rate_limit_retry and time.time() < self._blocked_until:
@@ -1810,12 +1817,20 @@ class AristonAPI:
             )
 
             if not response.ok:
+                _LOGGER.debug("HTTP %s for %s %s", response.status, method, path)
                 match response.status:
                     case 405:
                         if not is_retry:
                             if await self.async_connect():
                                 return await self.__async_request(
-                                    method, path, params, body, True, timeout_seconds
+                                    method,
+                                    path,
+                                    params,
+                                    body,
+                                    is_retry=True,
+                                    timeout_seconds=timeout_seconds,
+                                    retry_on_http_500=retry_on_http_500,
+                                    retry_on_http_429=retry_on_http_429,
                                 )
                             raise ConnectionException(
                                 "Login failed (password changed?)"
@@ -1832,6 +1847,8 @@ class AristonAPI:
                             params,
                             body,
                             timeout_seconds,
+                            retry_on_http_500=retry_on_http_500,
+                            retry_on_http_429=retry_on_http_429,
                         )
                     case 500 if not retry_on_http_500:
                         raise ConnectionException(response.status)
@@ -1839,7 +1856,14 @@ class AristonAPI:
                         if not is_retry:
                             await asyncio.sleep(5)
                             return await self.__async_request(
-                                method, path, params, body, True, timeout_seconds
+                                method,
+                                path,
+                                params,
+                                body,
+                                is_retry=True,
+                                timeout_seconds=timeout_seconds,
+                                retry_on_http_500=retry_on_http_500,
+                                retry_on_http_429=retry_on_http_429,
                             )
                         raise ConnectionException(response.status)
 
@@ -1859,6 +1883,7 @@ class AristonAPI:
         timeout_seconds: int = 30,
         *,
         retry_on_http_500: bool = True,
+        retry_on_http_429: bool = True,
     ) -> Any:
         """Async POST request"""
         return await self.__async_request(
@@ -1868,6 +1893,7 @@ class AristonAPI:
             body,
             timeout_seconds=timeout_seconds,
             retry_on_http_500=retry_on_http_500,
+            retry_on_http_429=retry_on_http_429,
         )
 
     async def __async_handle_rate_limit(
@@ -1879,18 +1905,36 @@ class AristonAPI:
         params: Optional[dict[str, Any]],
         body: Any,
         timeout_seconds: int,
+        *,
+        retry_on_http_500: bool,
+        retry_on_http_429: bool,
     ) -> Optional[dict[str, Any]]:
-        """Sleep out the 429 block window, retry once, share the deadline."""
-        content = await response.content.read()
+        """Record the shared deadline and wait to retry if allowed."""
+        try:
+            content = await response.content.read()
+        except (asyncio.TimeoutError, aiohttp.ClientPayloadError):
+            if retry_on_http_429:
+                raise
+            content = b""
         headers = getattr(response, "headers", None)
-        retry_plan = self._prepare_rate_limit_retry(content, headers, is_retry)
+        retry_plan = self._prepare_rate_limit_retry(
+            content, headers, is_retry, retry_on_http_429=retry_on_http_429
+        )
         if retry_plan is not None:
             wait_seconds, epoch = retry_plan
             await asyncio.sleep(wait_seconds)
             if self._claim_rate_limit_retry(epoch):
                 try:
                     return await self.__async_request(
-                        method, path, params, body, True, timeout_seconds, True
+                        method,
+                        path,
+                        params,
+                        body,
+                        is_retry=True,
+                        timeout_seconds=timeout_seconds,
+                        rate_limit_retry=True,
+                        retry_on_http_500=retry_on_http_500,
+                        retry_on_http_429=retry_on_http_429,
                     )
                 finally:
                     self._rate_limit_retry_in_flight = False

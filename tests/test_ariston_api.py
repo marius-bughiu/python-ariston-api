@@ -70,9 +70,10 @@ class FakeAsyncContent:
 
 
 class FakeAsyncRateLimitedResponse(FakeAsyncResponse):
-    def __init__(self):
+    def __init__(self, retry_after=None):
         super().__init__(status_code=429, content=b"rate limited")
         self.content = FakeAsyncContent(b"rate limited")
+        self.headers = {"Retry-After": retry_after} if retry_after is not None else {}
 
 
 class AristonAPIRequestTests(unittest.TestCase):
@@ -757,6 +758,15 @@ class AristonAPIRequestTests(unittest.TestCase):
                     (["C"], False),
                 ],
             ),
+            (
+                "single property",
+                ConnectionException(500),
+                [{"id": "PlantMode", "zn": 0}],
+                [
+                    (["PlantMode"], False),
+                    (["PlantMode"], True),
+                ],
+            ),
         )
 
         for scenario, failure, items, expected_requests in scenarios:
@@ -795,19 +805,19 @@ class AristonAPIRequestTests(unittest.TestCase):
                 self.assertEqual(result["features"], features)
                 self.assertEqual(requests, expected_requests)
 
-    def test_async_properties_splits_failing_pair_and_retries_cached_single(self):
+    def test_async_properties_splits_failing_chunks_and_retries_cached_single(self):
         api = AristonAPI("user", "password")
         features = {DeviceFeatures.ZONES: []}
-        items = [{"id": name, "zn": 0} for name in ("A", "B", "C", "D")]
+        items = [{"id": str(index), "zn": 0} for index in range(12)]
         requests = []
 
         def respond(_method, _path, *, json, **kwargs):
-            requested = [item["id"] for item in json["items"]]
+            requested = json["items"]
             use_cache = json["useCache"]
             requests.append((requested, use_cache))
-            if len(requested) > 2 or requested == ["A", "B"]:
+            if requested in (items, items[:8], items[:4], items[:2]):
                 return FakeAsyncResponse(status_code=500)
-            if requested == ["B"] and (
+            if requested == items[1:2] and (
                 not use_cache or requests.count((requested, True)) == 1
             ):
                 return FakeAsyncResponse(status_code=500)
@@ -831,75 +841,134 @@ class AristonAPIRequestTests(unittest.TestCase):
             (requests, sleep.await_args_list),
             (
                 [
-                    (["A", "B", "C", "D"], False),
-                    (["A", "B", "C", "D"], False),
-                    (["A", "B"], False),
-                    (["A"], False),
-                    (["B"], False),
-                    (["B"], True),
-                    (["B"], True),
-                    (["C", "D"], False),
+                    (items, False),
+                    (items[:8], False),
+                    (items[:4], False),
+                    (items[:2], False),
+                    (items[:1], False),
+                    (items[1:2], False),
+                    (items[1:2], True),
+                    (items[1:2], True),
+                    (items[2:4], False),
+                    (items[4:8], False),
+                    (items[8:], False),
                 ],
-                [call(5), call(5)],
+                [call(5)],
             ),
         )
         self.assertEqual(client.call_count, len(requests))
         for request in client.call_args_list:
             self.assertEqual(request.kwargs["timeout"].total, 90)
 
-    def test_async_properties_retries_batch_after_transient_http_500(self):
-        api = AristonAPI("user", "password")
-        features = {DeviceFeatures.ZONES: []}
-        items = [{"id": name, "zn": 0} for name in ("A", "B", "C")]
-        requests = []
-
-        def respond(_method, _path, *, json, **kwargs):
-            requests.append(json["items"])
-            if len(requests) == 1:
-                return FakeAsyncResponse(status_code=500)
-            return FakeAsyncResponse({"features": features, "items": json["items"]})
-
-        session = FakeAsyncSession(None)
-        with (
-            patch.object(api, "get_items", return_value=items),
-            patch.object(session, "request", new=AsyncMock(side_effect=respond)),
-            patch("ariston.ariston_api.aiohttp.ClientSession", return_value=session),
-            patch("ariston.ariston_api.asyncio.sleep", new=AsyncMock()) as sleep,
+    def test_async_properties_uses_chunks_after_full_batch_failure(self):
+        for size, failure in (
+            (34, "persistent HTTP 500"),
+            (44, "persistent HTTP 500"),
+            (44, "transient HTTP 500"),
+            (44, "timeout"),
         ):
-            result = asyncio.run(
-                api.async_get_properties("gw-1", features, "en", "si")
-            )
+            with self.subTest(size=size, failure=failure):
+                api = AristonAPI("user", "password")
+                features = {DeviceFeatures.ZONES: []}
+                items = [{"id": str(index), "zn": 0} for index in range(size)]
+                requests = []
 
-        self.assertEqual(result, {"features": features, "items": items})
-        self.assertEqual((requests, sleep.await_args_list), ([items, items], [call(5)]))
+                def respond(_method, _path, *, json, **kwargs):
+                    requested = json["items"]
+                    requests.append((requested, json["useCache"]))
+                    if len(requested) > 8:
+                        if failure == "timeout":
+                            raise asyncio.TimeoutError()
+                        if failure == "persistent HTTP 500" or len(requests) == 1:
+                            return FakeAsyncResponse(status_code=500)
+                    return FakeAsyncResponse({"features": features, "items": requested})
 
-    def test_async_properties_stops_fallback_chunks_after_http_429(self):
-        api = AristonAPI("user", "password")
+                session = FakeAsyncSession(None)
+                with (
+                    patch.object(api, "get_items", return_value=items),
+                    patch.object(session, "request", new=AsyncMock(side_effect=respond)),
+                    patch(
+                        "ariston.ariston_api.aiohttp.ClientSession", return_value=session
+                    ),
+                    patch("ariston.ariston_api.asyncio.sleep", new=AsyncMock()) as sleep,
+                ):
+                    result = asyncio.run(
+                        api.async_get_properties("gw-1", features, "en", "si")
+                    )
+
+                self.assertEqual(result, {"features": features, "items": items})
+                self.assertEqual(
+                    requests,
+                    [(items, False)]
+                    + [(items[index : index + 8], False) for index in range(0, size, 8)],
+                )
+                sleep.assert_not_awaited()
+
+    def test_async_properties_stops_on_http_429(self):
         features = {DeviceFeatures.ZONES: []}
-        items = [{"id": name, "zn": 0} for name in ("A", "B", "C", "D")]
-        requests = []
-
-        def respond(_method, _path, *, json, **kwargs):
-            requests.append(json["items"])
-            if json["items"] == items:
-                return FakeAsyncResponse(status_code=500)
-            return FakeAsyncRateLimitedResponse()
-
-        session = FakeAsyncSession(None)
-        with (
-            patch.object(api, "get_items", return_value=items),
-            patch.object(session, "request", new=AsyncMock(side_effect=respond)),
-            patch("ariston.ariston_api.aiohttp.ClientSession", return_value=session),
-            patch("ariston.ariston_api.asyncio.sleep", new=AsyncMock()) as sleep,
-            self.assertRaises(ConnectionException) as error,
+        items = [{"id": str(index), "zn": 0} for index in range(24)]
+        batches = [items, items[:8], items[8:16], items[16:]]
+        for rate_limit_index, retry_after, body_error, expected_cooldown in (
+            (0, "10", None, 11),
+            (2, "10", None, 11),
+            (2, "10", asyncio.TimeoutError, 11),
+            (2, "10", aiohttp.ClientPayloadError, 11),
+            (2, None, None, 60),
         ):
-            asyncio.run(api.async_get_properties("gw-1", features, "en", "si"))
+            with self.subTest(
+                rate_limit_index=rate_limit_index,
+                retry_after=retry_after,
+                body_error=body_error,
+            ):
+                api = AristonAPI("user", "password")
+                requests = []
+                now = 100.0
 
-        self.assertEqual(error.exception.args, (429, b"rate limited"))
-        self.assertGreater(error.exception.retry_after, 0)
-        self.assertEqual(
-            (requests, sleep.await_args_list), ([items, items, items[:2]], [call(5)])
-        )
+                def respond(method, _path, *, json, **kwargs):
+                    self.assertEqual(method, "POST")
+                    requested = json["items"]
+                    requests.append(requested)
+                    if len(requests) - 1 == rate_limit_index:
+                        response = FakeAsyncRateLimitedResponse(retry_after)
+                        if body_error is not None:
+                            response.content.read = AsyncMock(side_effect=body_error)
+                        return response
+                    if len(requests) == 1:
+                        return FakeAsyncResponse(status_code=500)
+                    return FakeAsyncResponse({"items": requested})
+
+                async def advance_time(seconds):
+                    nonlocal now
+                    now += seconds
+
+                session = FakeAsyncSession(None)
+                with (
+                    patch.object(api, "get_items", return_value=items),
+                    patch.object(session, "request", new=AsyncMock(side_effect=respond)),
+                    patch(
+                        "ariston.ariston_api.aiohttp.ClientSession", return_value=session
+                    ),
+                    patch("ariston.ariston_api.time.time", side_effect=lambda: now),
+                    patch(
+                        "ariston.ariston_api.asyncio.sleep",
+                        new=AsyncMock(side_effect=advance_time),
+                    ) as sleep,
+                ):
+                    with self.assertRaises(ConnectionException) as error:
+                        asyncio.run(
+                            api.async_get_properties("gw-1", features, "en", "si")
+                        )
+                    with self.assertRaises(ConnectionException) as sibling_error:
+                        asyncio.run(api.async_get_detailed_devices())
+
+                self.assertEqual(
+                    error.exception.args, (429, b"" if body_error else b"rate limited")
+                )
+                self.assertEqual(error.exception.retry_after, expected_cooldown)
+                self.assertEqual(sibling_error.exception.args[0], 429)
+                self.assertEqual(sibling_error.exception.retry_after, expected_cooldown)
+                self.assertEqual(requests, batches[: rate_limit_index + 1])
+                sleep.assert_not_awaited()
 
     def test_async_consumptions_settings_retries_http_500(self):
         api = AristonAPI("user", "password")
@@ -936,22 +1005,27 @@ class AristonAPIRequestTests(unittest.TestCase):
             requests = [(body["items"], body["useCache"]) for body in bodies]
             return error.exception, requests, sleep.await_args_list
 
-        with self.assertLogs("ariston.ariston_api", level="WARNING") as logs:
+        with self.assertLogs("ariston.ariston_api", level="DEBUG") as logs:
             server_error, server_calls, server_waits = exercise(500)
         self.assertEqual(server_error.args, (500,))
         self.assertIn("property A also failed with cache", logs.output[-1])
+        self.assertTrue(
+            any(
+                "HTTP 500 for POST" in entry and "/dataItems/" in entry
+                for entry in logs.output
+            )
+        )
         self.assertEqual(
             (server_calls, server_waits),
             (
                 [
-                    (items, False),
                     (items, False),
                     (items[:2], False),
                     (items[:1], False),
                     (items[:1], True),
                     (items[:1], True),
                 ],
-                [call(5), call(5)],
+                [call(5)],
             ),
         )
 
