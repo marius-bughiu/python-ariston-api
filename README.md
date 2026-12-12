@@ -139,7 +139,7 @@ Async
 await device.async_update_energy()
 ```
 ### Get energy produced (GALEVO heat pumps)
-The Ariston NET web app reports the energy a heat pump produced. These calls log in to the web app with the same username and password.
+The Ariston NET web app reports the energy a heat pump produced. These calls log in to the web app with the same username and password. The web app has a fixed address, so they only work with the default API URL and raise `ConnectionException` for any other. After an HTTP 429 from the web app they raise `ConnectionException(429, ...)`, with the wait in seconds in `retry_after`, until that wait is over.
 
 Sync
 ```python3

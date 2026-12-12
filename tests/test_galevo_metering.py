@@ -23,6 +23,8 @@ from ariston.const import (
 )
 from ariston.galevo_device import AristonGalevoDevice
 
+_OTHER_API_URL = ("R2 metering is only available with the Ariston NET API URL",)
+
 _LOGIN_HTML = '<input name="__RequestVerificationToken" value="TOKEN123" />'
 _METERING_URL = ARISTON_R2_METERING_GET_DATA.format("gw-1")
 _FEATURES = {"hasMetering": True}
@@ -31,9 +33,12 @@ _NO_DATA = ("R2 metering returned no data",)
 _NOT_JSON = ("R2 metering returned a non-JSON body (session expired?)",)
 
 
-def _response(status: int = 200, body: Any = None) -> Mock:
+def _response(status: int = 200, body: Any = None, headers: Any = None) -> Mock:
     """requests.Response stand-in; a str body is an HTML page, not JSON."""
-    response = Mock(status_code=status, text=body if isinstance(body, str) else "")
+    text = body if isinstance(body, str) else ""
+    response = Mock(
+        status_code=status, text=text, content=text.encode(), headers=headers or {}
+    )
     if isinstance(body, str):
         response.json.side_effect = ValueError("not JSON")
     else:
@@ -58,9 +63,10 @@ def _metering_posts(session: MagicMock) -> list[Any]:
 class _AiohttpResponse:
     """aiohttp response stand-in, also usable as its own context manager."""
 
-    def __init__(self, status: int = 200, body: Any = None) -> None:
+    def __init__(self, status: int = 200, body: Any = None, headers: Any = None) -> None:
         self.status = status
         self._body = body
+        self.headers = headers or {}
 
     async def __aenter__(self) -> _AiohttpResponse:
         return self
@@ -70,6 +76,9 @@ class _AiohttpResponse:
 
     async def text(self) -> str:
         return self._body if isinstance(self._body, str) else ""
+
+    async def read(self) -> bytes:
+        return (await self.text()).encode()
 
     async def json(self) -> Any:
         if isinstance(self._body, Exception):
@@ -82,10 +91,13 @@ class _AiohttpResponse:
 class _AiohttpSessions:
     """aiohttp.ClientSession stand-in: GETs return the login page, POSTs are queued."""
 
-    def __init__(self, *posts: _AiohttpResponse) -> None:
+    def __init__(
+        self, *posts: _AiohttpResponse, login_page: Any = None
+    ) -> None:
         self.opened: list[dict[str, Any]] = []
         self.requests: list[tuple[str, str, dict[str, Any]]] = []
         self._posts = list(posts)
+        self._login_page = login_page
 
     def __call__(self, **kwargs: Any) -> _AiohttpSessions:
         self.opened.append(kwargs)
@@ -99,7 +111,7 @@ class _AiohttpSessions:
 
     def get(self, url: str, **kwargs: Any) -> _AiohttpResponse:
         self.requests.append(("GET", url, kwargs))
-        return _AiohttpResponse(body=_LOGIN_HTML)
+        return self._login_page or _AiohttpResponse(body=_LOGIN_HTML)
 
     def post(self, url: str, **kwargs: Any) -> _AiohttpResponse:
         self.requests.append(("POST", url, kwargs))
@@ -221,18 +233,115 @@ class MeteringApiTests(unittest.TestCase):
         session = _requests_session(_response(302), _response(429))
         with self.assertRaises(ConnectionException) as error:
             self._get(api, session)
-        self.assertEqual(error.exception.args, (429,))
+        self.assertEqual(error.exception.args[0], 429)
         self.assertEqual(session.get.call_count, 1)
 
         async_api = AristonAPI("user", "pass")
         sessions = _AiohttpSessions(_AiohttpResponse(302), _AiohttpResponse(429))
         with self.assertRaises(ConnectionException) as error:
             self._async_get(async_api, sessions)
-        self.assertEqual(error.exception.args, (429,))
+        self.assertEqual(error.exception.args[0], 429)
         self.assertEqual(sessions.logins, 1)
 
-        # Only the REST API's block window pauses requests; R2 429s leave it alone.
+        # An R2 429 starts the R2 cooldown and leaves the REST API's block alone.
         self.assertEqual((api._blocked_until, async_api._blocked_until), (0.0, 0.0))
+        self.assertGreater(api._r2_blocked_until, time.time())
+        self.assertGreater(async_api._r2_blocked_until, time.time())
+
+    def test_http_429_pauses_metering_for_its_retry_after(self) -> None:
+        retry_after = {"Retry-After": "120"}
+        api = AristonAPI("user", "pass")
+        session = _requests_session(_response(302), _response(429, headers=retry_after))
+        for _ in range(2):  # the second call is refused without a request
+            with self.assertRaises(ConnectionException) as error:
+                self._get(api, session)
+            self.assertEqual(error.exception.args[0], 429)
+            self.assertAlmostEqual(error.exception.retry_after, 120, delta=2)
+        self.assertEqual(len(_metering_posts(session)), 1)
+        self.assertEqual(session.get.call_count, 1)
+
+        async_api = AristonAPI("user", "pass")
+        sessions = _AiohttpSessions(
+            _AiohttpResponse(302), _AiohttpResponse(429, headers=retry_after)
+        )
+        for _ in range(2):
+            with self.assertRaises(ConnectionException) as error:
+                self._async_get(async_api, sessions)
+            self.assertEqual(error.exception.args[0], 429)
+            self.assertAlmostEqual(error.exception.retry_after, 120, delta=2)
+        self.assertEqual(
+            [request[:2] for request in sessions.requests],
+            [
+                ("GET", ARISTON_R2_LOGIN_PAGE),
+                ("POST", ARISTON_R2_LOGIN_PAGE),
+                ("POST", _METERING_URL),
+            ],
+        )
+
+    def test_http_429_without_a_delay_backs_off_until_a_success(self) -> None:
+        api = AristonAPI("user", "pass")
+        session = _requests_session(
+            _response(302),
+            _response(429),
+            _response(429),
+            _response(body={"ok": True, "data": _DATA}),
+            _response(429),
+        )
+        cooldowns = []
+        for expect_data in (False, False, True, False):
+            api._r2_blocked_until = 0.0  # the previous cooldown is over
+            if expect_data:
+                self.assertEqual(self._get(api, session), _DATA)
+                continue
+            with self.assertRaises(ConnectionException) as error:
+                self._get(api, session)
+            cooldowns.append(round(error.exception.retry_after))
+        self.assertEqual(cooldowns, [60, 120, 60])
+
+    def test_http_429_on_login_pauses_metering(self) -> None:
+        retry_after = {"Retry-After": "30"}
+        login_page = _requests_session()
+        login_page.get.return_value = _response(429, headers=retry_after)
+        login_form = _requests_session(_response(429, headers=retry_after))
+        for session in (login_page, login_form):
+            api = AristonAPI("user", "pass")
+            with self.assertRaises(ConnectionException) as error:
+                self._get(api, session)
+            self.assertEqual(error.exception.args[0], 429)
+            self.assertAlmostEqual(error.exception.retry_after, 30, delta=2)
+            self.assertEqual(_metering_posts(session), [])
+            self.assertGreater(api._r2_blocked_until, time.time())
+            self.assertEqual(api._blocked_until, 0.0)
+
+        for sessions in (
+            _AiohttpSessions(login_page=_AiohttpResponse(429, headers=retry_after)),
+            _AiohttpSessions(_AiohttpResponse(429, headers=retry_after)),
+        ):
+            async_api = AristonAPI("user", "pass")
+            with self.assertRaises(ConnectionException) as error:
+                self._async_get(async_api, sessions)
+            self.assertEqual(error.exception.args[0], 429)
+            self.assertAlmostEqual(error.exception.retry_after, 30, delta=2)
+            self.assertNotIn(("POST", _METERING_URL), [r[:2] for r in sessions.requests])
+            self.assertGreater(async_api._r2_blocked_until, time.time())
+
+    def test_refuses_another_api_url_before_any_request(self) -> None:
+        api = AristonAPI("user", "pass", api_url="https://example.com/api/v2/")
+        requests = (
+            lambda: api.get_metering_data("gw-1", _FEATURES, None),
+            lambda: asyncio.run(api.async_get_metering_data("gw-1", _FEATURES, None)),
+        )
+
+        with patch("ariston.ariston_api.requests.Session") as requests_session, patch(
+            "ariston.ariston_api.aiohttp.ClientSession"
+        ) as client_session:
+            for request in requests:
+                with self.assertRaises(ConnectionException) as error:
+                    request()
+                self.assertEqual(error.exception.args, _OTHER_API_URL)
+
+        requests_session.assert_not_called()
+        client_session.assert_not_called()
 
     def test_failed_login_is_raised_without_trying_again(self) -> None:
         session = _requests_session(_response(500), _response(500))

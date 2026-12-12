@@ -7,6 +7,7 @@ import math
 import re
 import time
 from typing import Any, NoReturn, Optional
+from urllib.parse import urlsplit
 
 import asyncio
 import aiohttp
@@ -26,6 +27,7 @@ from .const import (
     ARISTON_TIME_PROGS,
     ARISTON_VELIS,
     ARISTON_MENU_ITEMS,
+    ARISTON_R2_BASE_URL,
     ARISTON_R2_HOME,
     ARISTON_R2_LOGIN_PAGE,
     ARISTON_R2_METERING_GET_DATA,
@@ -74,6 +76,20 @@ def _parse_retry_after_seconds(headers: Any) -> Optional[int]:
     if raw.isdigit():
         return max(1, int(raw))
     return None
+
+
+def _unparsable_cooldown_seconds(streak: int) -> int:
+    """Return the cooldown for the n-th 429 in a row without a parsable delay."""
+    return min(
+        _UNPARSABLE_COOLDOWN_MAX_SECONDS,
+        _UNPARSABLE_COOLDOWN_BASE_SECONDS * (2 ** min(streak - 1, 4)),
+    )
+
+
+def _origin(url: str) -> tuple[str, str]:
+    """Return the lowercased scheme and host of a URL."""
+    parts = urlsplit(url)
+    return parts.scheme.lower(), parts.netloc.lower()
 
 
 def _raise_unless_http_500(error: ConnectionException) -> None:
@@ -166,6 +182,10 @@ class AristonAPI:
         self._rate_limit_streak = 0
         self._rate_limit_retry_epoch = 0
         self._rate_limit_retry_in_flight = False
+        # The R2 web app's own 429 cooldown. Nothing shows that it shares the
+        # REST API's rate limit, so an R2 429 leaves the REST block alone.
+        self._r2_blocked_until = 0.0
+        self._r2_rate_limit_streak = 0
         # Cached menu item query strings per gateway once hybrid discovery succeeds.
         self._hybrid_menu_items: dict[str, tuple[str, ...]] = {}
         self._hybrid_menu_grouped_mode: set[str] = set()
@@ -888,6 +908,51 @@ class AristonAPI:
         """GET request"""
         return self.__request("GET", path, params, None)
 
+    def _check_r2_metering_allowed(self) -> None:
+        """Raise before any R2 metering request that must not be sent.
+
+        The web app has a fixed address, so with another API URL the
+        configured credentials would go to Ariston NET instead of the API
+        the caller chose. A 429 from the web app pauses metering until its
+        cooldown ends, and so does a block on the REST API.
+        """
+        if _origin(self.__api_url) != _origin(ARISTON_R2_BASE_URL):
+            raise ConnectionException(
+                "R2 metering is only available with the Ariston NET API URL"
+            )
+        now = time.time()
+        if now < self._r2_blocked_until:
+            raise ConnectionException(
+                429,
+                "R2 rate limited; skipping request until the cooldown ends",
+                retry_after=self._r2_blocked_until - now,
+            )
+        if now < self._blocked_until:
+            raise self._rate_limit_exception(
+                "Rate limited; skipping request until the block window ends"
+            )
+
+    def _r2_rate_limit_exception(
+        self, content: bytes, headers: Any
+    ) -> ConnectionException:
+        """Start the R2 cooldown after a 429 and return the error to raise."""
+        now = time.time()
+        delay = _parse_block_seconds(content)
+        if delay is None:
+            delay = _parse_retry_after_seconds(headers)
+        if delay is None:
+            self._r2_rate_limit_streak += 1
+            delay = _unparsable_cooldown_seconds(self._r2_rate_limit_streak)
+        self._r2_blocked_until = max(self._r2_blocked_until, now + delay)
+        remaining = self._r2_blocked_until - now
+        _LOGGER.warning(
+            "R2 web app rate limited (429); pausing R2 metering for %s seconds",
+            math.ceil(remaining),
+        )
+        return ConnectionException(
+            429, "R2 web app rate limited (HTTP 429)", retry_after=remaining
+        )
+
     def _r2_session(self) -> requests.Session:
         """Lazily create the R2 requests session (holds the auth cookies)."""
         if self.__r2_requests_session is None:
@@ -900,6 +965,8 @@ class AristonAPI:
         self.__r2_logged_in = False
         session = self._r2_session()
         login_page = session.get(ARISTON_R2_LOGIN_PAGE)
+        if login_page.status_code == 429:
+            raise self._r2_rate_limit_exception(login_page.content, login_page.headers)
         if login_page.status_code != 200:
             raise ConnectionException(
                 f"R2 login page returned HTTP {login_page.status_code}"
@@ -921,6 +988,8 @@ class AristonAPI:
             },
             allow_redirects=False,
         )
+        if login.status_code == 429:
+            raise self._r2_rate_limit_exception(login.content, login.headers)
         if login.status_code not in (200, 302):
             raise ConnectionException(f"R2 login returned HTTP {login.status_code}")
         self.__r2_logged_in = True
@@ -1005,10 +1074,7 @@ class AristonAPI:
         self, gw_id: str, features: dict[str, Any], has_cooling: Optional[bool]
     ) -> dict[str, Any]:
         """Get the web app's metering data (energy used and produced)."""
-        if time.time() < self._blocked_until:
-            raise self._rate_limit_exception(
-                "Rate limited; skipping request until the block window ends"
-            )
+        self._check_r2_metering_allowed()
         body = {"features": features, "hasCooling": has_cooling}
         if not self.__r2_logged_in:
             self._r2_login()
@@ -1031,8 +1097,11 @@ class AristonAPI:
             headers={"X-Requested-With": "XMLHttpRequest"},
             timeout=30,
         )
+        if response.status_code == 429:
+            raise self._r2_rate_limit_exception(response.content, response.headers)
         if response.status_code != 200:
             raise ConnectionException(response.status_code)
+        self._r2_rate_limit_streak = 0
         try:
             payload = response.json()
         except ValueError as err:
@@ -1504,6 +1573,10 @@ class AristonAPI:
             headers={"User-Agent": ARISTON_R2_USER_AGENT},
         ) as session:
             async with session.get(ARISTON_R2_LOGIN_PAGE) as response:
+                if response.status == 429:
+                    raise self._r2_rate_limit_exception(
+                        await response.read(), response.headers
+                    )
                 html = await response.text()
                 if response.status != 200:
                     raise ConnectionException(
@@ -1528,6 +1601,10 @@ class AristonAPI:
                 },
                 allow_redirects=False,
             ) as response:
+                if response.status == 429:
+                    raise self._r2_rate_limit_exception(
+                        await response.read(), response.headers
+                    )
                 if response.status not in (200, 302):
                     raise ConnectionException(
                         f"R2 login returned HTTP {response.status}"
@@ -1625,10 +1702,7 @@ class AristonAPI:
         self, gw_id: str, features: dict[str, Any], has_cooling: Optional[bool]
     ) -> dict[str, Any]:
         """Async get the web app's metering data (energy used and produced)."""
-        if time.time() < self._blocked_until:
-            raise self._rate_limit_exception(
-                "Rate limited; skipping request until the block window ends"
-            )
+        self._check_r2_metering_allowed()
         body = {"features": features, "hasCooling": has_cooling}
         if not self.__r2_logged_in:
             await self._async_r2_login()
@@ -1656,8 +1730,13 @@ class AristonAPI:
             async with session.post(
                 ARISTON_R2_METERING_GET_DATA.format(gw_id), json=body
             ) as response:
+                if response.status == 429:
+                    raise self._r2_rate_limit_exception(
+                        await response.read(), response.headers
+                    )
                 if response.status != 200:
                     raise ConnectionException(response.status)
+                self._r2_rate_limit_streak = 0
                 try:
                     payload = await response.json()
                 except (aiohttp.ContentTypeError, ValueError) as err:
