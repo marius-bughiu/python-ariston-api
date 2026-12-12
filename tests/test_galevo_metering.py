@@ -279,24 +279,60 @@ class MeteringApiTests(unittest.TestCase):
         )
 
     def test_http_429_without_a_delay_backs_off_until_a_success(self) -> None:
-        api = AristonAPI("user", "pass")
+        ok = {"ok": True, "data": _DATA}
+        api, async_api = AristonAPI("user", "pass"), AristonAPI("user", "pass")
         session = _requests_session(
             _response(302),
             _response(429),
             _response(429),
-            _response(body={"ok": True, "data": _DATA}),
+            _response(body=ok),
             _response(429),
         )
-        cooldowns = []
-        for expect_data in (False, False, True, False):
-            api._r2_blocked_until = 0.0  # the previous cooldown is over
-            if expect_data:
-                self.assertEqual(self._get(api, session), _DATA)
-                continue
-            with self.assertRaises(ConnectionException) as error:
-                self._get(api, session)
-            cooldowns.append(round(error.exception.retry_after))
-        self.assertEqual(cooldowns, [60, 120, 60])
+        sessions = _AiohttpSessions(
+            _AiohttpResponse(302),
+            _AiohttpResponse(429),
+            _AiohttpResponse(429),
+            _AiohttpResponse(body=ok),
+            _AiohttpResponse(429),
+        )
+        for client, get in (
+            (api, lambda: self._get(api, session)),
+            (async_api, lambda: self._async_get(async_api, sessions)),
+        ):
+            cooldowns = []
+            for expect_data in (False, False, True, False):
+                client._r2_blocked_until = 0.0  # the previous cooldown is over
+                if expect_data:
+                    self.assertEqual(get(), _DATA)
+                    continue
+                with self.assertRaises(ConnectionException) as error:
+                    get()
+                cooldowns.append(round(error.exception.retry_after))
+            self.assertEqual(cooldowns, [60, 120, 60])
+
+    def test_http_429_body_delay_wins_over_retry_after(self) -> None:
+        body, retry_after = "Blocked for 300 seconds", {"Retry-After": "120"}
+        api = AristonAPI("user", "pass")
+        session = _requests_session(_response(302), _response(429, body, retry_after))
+        with self.assertRaises(ConnectionException) as error:
+            self._get(api, session)
+        self.assertAlmostEqual(error.exception.retry_after, 300, delta=2)
+
+        async_api = AristonAPI("user", "pass")
+        sessions = _AiohttpSessions(
+            _AiohttpResponse(302), _AiohttpResponse(429, body, retry_after)
+        )
+        with self.assertRaises(ConnectionException) as error:
+            self._async_get(async_api, sessions)
+        self.assertAlmostEqual(error.exception.retry_after, 300, delta=2)
+
+    def test_a_later_shorter_http_429_keeps_the_longer_cooldown(self) -> None:
+        # Two requests in flight at once can both get a 429.
+        api = AristonAPI("user", "pass")
+        api._r2_rate_limit_exception(b"", {"Retry-After": "300"})
+        error = api._r2_rate_limit_exception(b"", {"Retry-After": "30"})
+        self.assertAlmostEqual(error.retry_after, 300, delta=2)
+        self.assertAlmostEqual(api._r2_blocked_until - time.time(), 300, delta=2)
 
     def test_http_429_on_login_pauses_metering(self) -> None:
         retry_after = {"Retry-After": "30"}
