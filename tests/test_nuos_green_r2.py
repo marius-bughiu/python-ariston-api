@@ -272,6 +272,7 @@ class NuosGreenR2Tests(unittest.TestCase):
         )
 
     def test_r2_setdata_failure_redacts_response_details(self) -> None:
+        self.longMessage = False
         private_value = "synthetic-private-value"
         body = {"success": False, "data": {"Cookie": private_value, "errorCode": 12}}
         for is_async in (False, True):
@@ -288,19 +289,23 @@ class NuosGreenR2Tests(unittest.TestCase):
                         "ariston.ariston_api.aiohttp.ClientSession",
                         return_value=async_session,
                     ),
-                    self.assertRaises(ConnectionException) as error,
                 ):
                     if is_async:
-                        asyncio.run(api._async_r2_post_set_data("GW", {}))
+                        request = api._async_r2_post_set_data("GW", {})
+                        with self.assertRaises(ConnectionException) as error:
+                            asyncio.run(request)
                     else:
-                        api._r2_post_set_data("GW", {})
+                        with self.assertRaises(ConnectionException) as error:
+                            api._r2_post_set_data("GW", {})
 
                 message = str(error.exception)
-                self.assertTrue(
-                    private_value not in message, "Private R2 value appeared in the error"
+                self.assertNotIn(
+                    private_value, message, "Private R2 value appeared in the error"
                 )
                 self.assertIn("'errorCode': 12", message)
-                self.assertTrue(body["data"]["Cookie"] == private_value)
+                self.assertEqual(
+                    body["data"]["Cookie"], private_value, "The original body changed"
+                )
 
     # -- sync twin (requests) --
 

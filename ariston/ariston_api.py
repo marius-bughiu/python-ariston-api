@@ -54,6 +54,8 @@ _UNPARSABLE_COOLDOWN_BASE_SECONDS = 60
 _UNPARSABLE_COOLDOWN_MAX_SECONDS = 600
 _INCOMPLETE_MENU_CACHE_TTL_SECONDS = 3600
 _PROPERTY_FALLBACK_CHUNK_SIZE = 8
+_R2_GETDATA_NO_PLANT_DATA = "R2 GetData returned no plant data (session expired?)"
+_R2_SETDATA_NON_JSON = "R2 SetData returned a non-JSON body (session expired?)"
 _LOG_REDACTION = "[REDACTED]"
 _LOG_FIELD_SEPARATOR = re.compile(r"[^a-z0-9]")
 _PRIVATE_LOG_FIELDS = frozenset(
@@ -154,6 +156,11 @@ def _log_request(method: str, path: str, params: Optional[dict[str, Any]]) -> No
             _redact_log_url(path),
             _redact_log_data(params),
         )
+
+
+def _log_response_json(value: Any) -> None:
+    if _LOGGER.isEnabledFor(logging.DEBUG):
+        _LOGGER.debug("Response %s", _redact_log_data(value))
 
 
 def _parse_block_seconds(content: bytes) -> Optional[int]:
@@ -980,8 +987,7 @@ class AristonAPI:
             self._rate_limit_streak = 0
         if len(response.content) > 0:
             json = response.json()
-            if _LOGGER.isEnabledFor(logging.DEBUG):
-                _LOGGER.debug("Response %s", _redact_log_data(json))
+            _log_response_json(json)
             return json
 
         return None
@@ -1068,9 +1074,7 @@ class AristonAPI:
             # An expired R2 forms-auth session redirects to the login page:
             # HTTP 200 text/html. Surface as ConnectionException so the
             # caller's fresh-login retry fires.
-            raise ConnectionException(
-                "R2 GetData returned no plant data (session expired?)"
-            ) from err
+            raise ConnectionException(_R2_GETDATA_NO_PLANT_DATA) from err
 
     def _r2_post_set_data(self, gw_id: str, payload: dict[str, Any]) -> None:
         """POST the R2 SetData envelope and validate the response."""
@@ -1086,9 +1090,7 @@ class AristonAPI:
         try:
             body = response.json()
         except ValueError as err:
-            raise ConnectionException(
-                "R2 SetData returned a non-JSON body (session expired?)"
-            ) from err
+            raise ConnectionException(_R2_SETDATA_NON_JSON) from err
         if isinstance(body, dict) and body.get("success") is False:
             raise ConnectionException(
                 f"R2 SetData reported failure: {_redact_log_data(body)}"
@@ -1624,16 +1626,14 @@ class AristonAPI:
                     )
                 try:
                     body = await _async_read_response_json(
-                        response, "R2 GetData returned no plant data (session expired?)"
+                        response, _R2_GETDATA_NO_PLANT_DATA
                     )
                     return body["data"]["plantData"]
                 except (KeyError, ValueError) as err:
                     # An expired R2 forms-auth session redirects to the login
                     # page: HTTP 200 text/html. Surface as ConnectionException
                     # so the caller's fresh-login retry fires.
-                    raise ConnectionException(
-                        "R2 GetData returned no plant data (session expired?)"
-                    ) from err
+                    raise ConnectionException(_R2_GETDATA_NO_PLANT_DATA) from err
 
     async def async_set_nuos_mode_via_r2(
         self, gw_id: str, value: NuosSplitOperativeMode
@@ -1688,15 +1688,13 @@ class AristonAPI:
                     )
                 try:
                     body = await _async_read_response_json(
-                        response, "R2 SetData returned a non-JSON body (session expired?)"
+                        response, _R2_SETDATA_NON_JSON
                     )
                 except ValueError as err:
                     # An expired session turns the POST into a redirect to
                     # the login page (HTTP 200 text/html) — auth failure,
                     # not success.
-                    raise ConnectionException(
-                        "R2 SetData returned a non-JSON body (session expired?)"
-                    ) from err
+                    raise ConnectionException(_R2_SETDATA_NON_JSON) from err
         if isinstance(body, dict) and body.get("success") is False:
             raise ConnectionException(
                 f"R2 SetData reported failure: {_redact_log_data(body)}"
@@ -2001,8 +1999,7 @@ class AristonAPI:
                 json = await _async_read_response_json(
                     response, "Ariston API response is not JSON"
                 )
-                if _LOGGER.isEnabledFor(logging.DEBUG):
-                    _LOGGER.debug("Response %s", _redact_log_data(json))
+                _log_response_json(json)
                 return json
 
             return None

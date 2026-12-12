@@ -78,6 +78,7 @@ class FakeAsyncRateLimitedResponse(FakeAsyncResponse):
 
 class AristonAPIRequestTests(unittest.TestCase):
     def test_request_logs_redact_private_values_and_keep_json(self):
+        self.longMessage = False
         private_value = "synthetic-private-value"
         redacted = "[REDACTED]"
         path = (
@@ -164,22 +165,24 @@ class AristonAPIRequestTests(unittest.TestCase):
                     request_args[1] == path and request_kwargs["params"] == params
                 )
                 log_output = "\n".join(logs.output)
-                self.assertTrue(
-                    private_value not in log_output, "Private value appeared in debug logs"
+                self.assertNotIn(
+                    private_value, log_output, "Private value appeared in debug logs"
                 )
-                self.assertTrue(
-                    "basic-user" not in log_output, "URL user appeared in debug logs"
+                self.assertNotIn(
+                    "basic-user", log_output, "URL user appeared in debug logs"
                 )
                 self.assertIn("menuItems=349,348", log_output)
                 self.assertIn("accountId=account-1", log_output)
                 self.assertIn("auth%5Ftoken=[REDACTED]", log_output)
                 self.assertIn("'culture': 'en-US'", log_output)
-                self.assertTrue(
-                    f"Response {payload(redacted, redacted)}" in log_output,
+                self.assertIn(
+                    f"Response {payload(redacted, redacted)}",
+                    log_output,
                     "The JSON log did not preserve the expected fields and redactions",
                 )
 
     def test_async_http_status_log_redacts_private_url_values(self):
+        self.longMessage = False
         private_value = "synthetic-private-value"
         api = AristonAPI("user", "password")
         endpoint = "https://example.test/api/remote/plants/gw-1"
@@ -192,7 +195,7 @@ class AristonAPIRequestTests(unittest.TestCase):
             self.assertIsNone(asyncio.run(api._async_get(path)))
 
         log_output = "\n".join(logs.output)
-        self.assertTrue(private_value not in log_output, "Private URL value appeared in logs")
+        self.assertNotIn(private_value, log_output, "Private URL value appeared in logs")
         self.assertIn(
             f"HTTP 404 for GET {endpoint}?token=[REDACTED]&accountId=account-1",
             log_output,
@@ -213,14 +216,14 @@ class AristonAPIRequestTests(unittest.TestCase):
         )
         response = FakeAsyncResponse(content=b"<html>")
         response.json = AsyncMock(side_effect=error)
-        with (
-            patch(
-                "ariston.ariston_api.aiohttp.ClientSession",
-                return_value=FakeAsyncSession(response),
-            ),
-            self.assertRaises(ConnectionException) as raised,
+        api = AristonAPI("user", "password")
+        with patch(
+            "ariston.ariston_api.aiohttp.ClientSession",
+            return_value=FakeAsyncSession(response),
         ):
-            asyncio.run(AristonAPI("user", "password")._async_get(path))
+            request = api._async_get(path)
+            with self.assertRaises(ConnectionException) as raised:
+                asyncio.run(request)
 
         message = str(raised.exception)
         self.assertIn("not JSON", message)
@@ -235,6 +238,7 @@ class AristonAPIRequestTests(unittest.TestCase):
         )
 
     def test_rate_limit_exception_representation_hides_response_body(self):
+        self.longMessage = False
         content = b"synthetic-private-value"
         for is_async in (False, True):
             with self.subTest(is_async=is_async):
@@ -258,12 +262,14 @@ class AristonAPIRequestTests(unittest.TestCase):
                         api.get_detailed_devices()
 
                 for message in (str(error.exception), repr(error.exception)):
-                    self.assertTrue(
-                        content.decode() not in message, "Private body appeared in the error"
+                    self.assertNotIn(
+                        content.decode(), message, "Private body appeared in the error"
                     )
                     self.assertIn("429", message)
-                self.assertTrue(
-                    error.exception.args[1] == (content if is_async else content.decode())
+                self.assertEqual(
+                    error.exception.args[1],
+                    content if is_async else content.decode(),
+                    "The exception did not retain the original rate-limit response body",
                 )
                 self.assertGreater(error.exception.retry_after, 0)
 
@@ -1144,12 +1150,12 @@ class AristonAPIRequestTests(unittest.TestCase):
                         new=AsyncMock(side_effect=advance_time),
                     ) as sleep,
                 ):
+                    properties = api.async_get_properties("gw-1", features, "en", "si")
                     with self.assertRaises(ConnectionException) as error:
-                        asyncio.run(
-                            api.async_get_properties("gw-1", features, "en", "si")
-                        )
+                        asyncio.run(properties)
+                    devices = api.async_get_detailed_devices()
                     with self.assertRaises(ConnectionException) as sibling_error:
-                        asyncio.run(api.async_get_detailed_devices())
+                        asyncio.run(devices)
 
                 self.assertEqual(
                     error.exception.args, (429, b"" if body_error else b"rate limited")
