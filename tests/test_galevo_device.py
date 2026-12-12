@@ -837,6 +837,14 @@ class AristonGalevoDeviceTests(unittest.TestCase):
                 {"LastMonth": [{"elect": 60, "cool": 30}]},
             )
 
+            # A sequence whose values are null counts as missing.
+            device.consumptions_sequences[0]["v"] = None
+            device.consumptions_sequences[3]["v"] = None
+            self.assertEqual(
+                device._calc_energy_account(),
+                {"LastMonth": [{"elect": 60, "cool": 0}]},
+            )
+
     def test_calculated_energy_account_counts_last_month_in_the_plant_date(self):
         device = self.make_device()
         cases = [
