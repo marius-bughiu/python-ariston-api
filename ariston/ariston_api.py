@@ -6,7 +6,7 @@ import logging
 import math
 import re
 import time
-from typing import Any, Optional
+from typing import Any, NoReturn, Optional
 
 import asyncio
 import aiohttp
@@ -402,13 +402,19 @@ class AristonAPI:
     def _get_cached_menu_queries(
         self, gw_id: str, include_hybrid_items: bool
     ) -> Optional[tuple[str, ...]]:
-        """Return unexpired cached menu-item queries for a gateway, if any."""
+        """Return unexpired cached menu-item queries for a gateway, if any.
+
+        An expired cache is kept and its deadline renewed before discovery
+        runs. Successful discovery replaces it. If discovery fails, the next
+        polls keep using it until the new deadline.
+        """
         if not include_hybrid_items:
             return None
         expires_at = self._hybrid_menu_items_expires_at.get(gw_id)
         if expires_at is not None and time.time() >= expires_at:
-            self._hybrid_menu_items.pop(gw_id, None)
-            self._hybrid_menu_items_expires_at.pop(gw_id, None)
+            self._hybrid_menu_items_expires_at[gw_id] = (
+                time.time() + _INCOMPLETE_MENU_CACHE_TTL_SECONDS
+            )
             return None
         return self._hybrid_menu_items.get(gw_id)
 
@@ -423,6 +429,26 @@ class AristonAPI:
         self._hybrid_menu_items_expires_at.pop(gw_id, None)
         if cached is not None and len(cached) == 1:
             self._hybrid_menu_grouped_mode.add(gw_id)
+
+    def _handle_cached_menu_failure(
+        self, gw_id: str, error: ConnectionException
+    ) -> NoReturn:
+        """Update the menu cache after a failed cached query, then re-raise.
+
+        The device keeps its last menu values on HTTP 500/550, so the poll sends
+        no more menu requests. A failed combined query starts grouped mode and
+        discovery runs on the next poll. In grouped mode the cache is kept, and
+        discovery runs when it expires.
+        """
+        if gw_id not in self._hybrid_menu_grouped_mode:
+            self._handle_cached_menu_error(gw_id, error)
+        else:
+            if error.args[:1] not in ((500,), (550,)):
+                raise error
+            self._hybrid_menu_items_expires_at.setdefault(
+                gw_id, time.time() + _INCOMPLETE_MENU_CACHE_TTL_SECONDS
+            )
+        raise error
 
     def _store_discovered_menu_items(
         self,
@@ -459,9 +485,8 @@ class AristonAPI:
                     if part:
                         cached_items.extend(part)
             except ConnectionException as error:
-                self._handle_cached_menu_error(gw_id, error)
-            else:
-                return cached_items
+                self._handle_cached_menu_failure(gw_id, error)
+            return cached_items
 
         core_query = MenuItemNames.core_values()
         items = self._get(_menu_items_path(self.__api_url, gw_id, core_query))
@@ -1311,9 +1336,8 @@ class AristonAPI:
                     if part:
                         cached_items.extend(part)
             except ConnectionException as error:
-                self._handle_cached_menu_error(gw_id, error)
-            else:
-                return cached_items
+                self._handle_cached_menu_failure(gw_id, error)
+            return cached_items
 
         core_query = MenuItemNames.core_values()
         items = await self._async_get(_menu_items_path(self.__api_url, gw_id, core_query))
